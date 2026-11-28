@@ -12,7 +12,7 @@ from ..config import settings
 from ..db import get_db
 from ..deps import current_user
 from ..mailer import send_mail
-from ..schemas import LoginIn, ProfileIn, RefreshIn, RegisterIn, ResetIn, TokenIn
+from ..schemas import LoginIn, ProfileIn, RefreshIn, RegisterIn, ResetIn, TokenIn,ForgoIn
 from ..security import (
     hash_password, make_access_token, new_opaque_token, token_hash, validate_email,
     validate_password, validate_username, verify_password,
@@ -268,4 +268,44 @@ def export_data(user=Depends(current_user), db: Session = Depends(get_db)):
         "videos": [{"id": v.id, "title": v.title, "description": v.description,
                     "created_at": v.created_at.isoformat()} for v in videos],
         "exported_at": datetime.now(timezone.utc).isoformat(),
+        @router.post("/forgot-password")
+def forgot_password(payload: ForgotIn, db: Session = Depends(get_db)):
+    """यूजर के ईमेल पर पासवर्ड रीसेट करने का टोकन भेजने के लिए"""
+    email = payload.email.strip().lower()
+    user = db.scalar(select(m.User).where(m.User.email == email))
+    if not user:
+        # सुरक्षा कारणों से हम "Email sent" ही दिखाएंगे ताकि हैकर्स को पता न चले कि ईमेल मौजूद है या नहीं
+        return {"message": "If the account exists, a reset token has been sent."}
+    
+    reset_token = new_opaque_token()
+    db.add(m.AuthToken(
+        user_id=user.id, token_hash=token_hash(reset_token), kind="reset",
+        expires_at=datetime.now(timezone.utc) + timedelta(hours=2),
+    ))
+    db.commit()
+    send_mail(email, "Reset your Zynora password", f"Your password reset token: {reset_token}")
+    return {"message": "Password reset token sent successfully"}
+
+
+@router.post("/reset-password")
+def reset_password(payload: ResetIn, db: Session = Depends(get_db)):
+    """नया पासवर्ड सेट करने के लिए"""
+    row = db.scalar(select(m.AuthToken).where(
+        m.AuthToken.token_hash == token_hash(payload.token),
+        m.AuthToken.kind == "reset", m.AuthToken.revoked.is_(False),
+        m.AuthToken.expires_at > datetime.now(timezone.utc),
+    ))
+    if not row:
+        raise HTTPException(400, "Invalid or expired reset token")
+        
+    user = db.get(m.User, row.user_id)
+    if not user:
+        raise HTTPException(404, "User not found")
+        
+    password = validate_password(payload.password)
+    user.password_hash = hash_password(password)
+    row.revoked = True
+    db.commit()
+    return {"message": "Password reset successful"}
+
     }
